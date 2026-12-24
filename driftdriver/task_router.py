@@ -524,9 +524,19 @@ def claim_task(task_id: str, repo_path: Path, *, actor: str = "driftdriver-route
         return False
     try:
         result = _run_wg(repo_path, "claim", task_id, "--actor", actor)
-        return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+    if result.returncode != 0:
+        return False
+    # Snapshot at claim: pin the verify commands the acceptance gate
+    # will judge this attempt against, before any contract edits.
+    try:
+        from driftdriver.acceptance_gate import snapshot_verify
+
+        snapshot_verify(resolve_workgraph_dir(repo_path).path, task_id)
+    except Exception:  # noqa: BLE001 - the pin must never wedge a claim
+        pass
+    return True
 
 
 def _unclaim_task(task_id: str, repo_path: Path) -> None:

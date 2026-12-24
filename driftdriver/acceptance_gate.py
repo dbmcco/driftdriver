@@ -63,6 +63,7 @@ class GateResult:
     degrade_count: int = 0
     degrade_ceiling: int = 3
     reason: str = ""
+    contract_drift: bool = False
 
     @property
     def passed_count(self) -> int:
@@ -85,6 +86,7 @@ class GateResult:
             "total": self.total_count,
             "degrade_count": self.degrade_count,
             "degrade_ceiling": self.degrade_ceiling,
+            "contract_drift": self.contract_drift,
             "reason": self.reason,
             "results": [
                 {"command": r.command, "passed": r.passed, "exit_code": r.exit_code}
@@ -579,6 +581,69 @@ def _extract_verify_commands(description: str) -> VerifyExtraction:
     return VerifyExtraction(first)
 
 
+def _snapshot_dir(wg_dir: Path) -> Path:
+    return wg_dir / "verify-snapshots"
+
+
+def _read_task_description(graph_path: Path, task_id: str) -> str | None:
+    """Read one task description from graph.jsonl, or None when absent."""
+    if not graph_path.exists():
+        return None
+    try:
+        for line in graph_path.read_text().splitlines():
+            if not line.strip():
+                continue
+            task = json.loads(line)
+            if task.get("id") == task_id:
+                return str(task.get("description", ""))
+    except (json.JSONDecodeError, OSError):
+        pass
+    return None
+
+
+def snapshot_verify(wg_dir: Path, task_id: str) -> dict[str, Any] | None:
+    """Pin a task verify-command list at claim time (snapshot at claim).
+
+    Called when a task is claimed; each claim re-pins the contract as it
+    stands at that claim. The gate later runs the snapshotted commands, so
+    a contract mutated mid-flight cannot change what completion is judged
+    against - the attempt is judged by the contract it began under.
+    Returns the payload written, or None when the graph is unreadable
+    (fail closed: no pin, the gate falls back to the live contract).
+    """
+    description = _read_task_description(wg_dir / "graph.jsonl", task_id)
+    if description is None:
+        return None
+    from datetime import datetime, timezone
+
+    payload: dict[str, Any] = {
+        "task_id": task_id,
+        "snapshot_at": datetime.now(timezone.utc).isoformat(),
+    }
+    extraction = _extract_verify_commands(description)
+    if extraction.malformed:
+        payload["malformed"] = True
+        payload["error"] = extraction.error
+    else:
+        payload["commands"] = extraction.commands
+    directory = _snapshot_dir(wg_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{task_id}.json"
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    return payload
+
+
+def _load_snapshot(wg_dir: Path, task_id: str) -> dict[str, Any] | None:
+    path = _snapshot_dir(wg_dir) / f"{task_id}.json"
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
 def check_task(wg_dir: Path, task_id: str, *, record_degrade: bool = True) -> GateResult:
     """Read a task's verify commands from graph.jsonl and run the acceptance gate.
 
@@ -602,20 +667,42 @@ def check_task(wg_dir: Path, task_id: str, *, record_degrade: bool = True) -> Ga
             reason=f"graph.jsonl not found at {graph_path}",
         )
 
-    # Find the task in graph.jsonl (each line is a JSON task object)
-    description = ""
-    try:
-        for line in graph_path.read_text().splitlines():
-            if not line.strip():
-                continue
-            task = json.loads(line)
-            if task.get("id") == task_id:
-                description = task.get("description", "")
-                break
-    except (json.JSONDecodeError, OSError):
-        pass
+    description = _read_task_description(graph_path, task_id) or ""
+
+    snapshot = _load_snapshot(wg_dir, task_id)
+    if snapshot is not None and snapshot.get("malformed"):
+        # The claim-time contract was already unparseable: the pin itself
+        # blocks. A live fix cannot un-pin a malformed claim.
+        return GateResult(
+            status="malformed_contract",
+            task_id=task_id,
+            reason=(
+                "Task contract was malformed when the task was claimed "
+                f"(snapshot: {snapshot.get('error')}). Completion blocked - "
+                "re-claim under a parseable contract."
+            ),
+        )
 
     extraction = _extract_verify_commands(description)
+    if snapshot is not None:
+        # Snapshot at claim: the attempt is judged by the contract it
+        # began under. The gate runs the snapshotted commands; a live
+        # contract that has since changed is recorded as drift.
+        commands = [str(c) for c in snapshot.get("commands", [])]
+        drift = not extraction.malformed and extraction.commands != commands
+        result = evaluate_acceptance(
+            task_id, commands, repo, record_degrade=record_degrade
+        )
+        if drift:
+            result.contract_drift = True
+            result.reason = (
+                result.reason
+                + (" " if result.reason else "")
+                + "Note: the wg-contract verify entry changed after claim; "
+                "the gate ran the commands pinned at claim time."
+            ).strip()
+        return result
+
     if extraction.malformed:
         # Fail closed: an advertised-but-unparseable contract blocks
         # completion outright. It is not a degrade-able verify failure —
