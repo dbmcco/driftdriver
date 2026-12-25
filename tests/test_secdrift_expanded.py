@@ -301,6 +301,10 @@ class TestScanSensitiveArtifacts(unittest.TestCase):
             self.assertEqual(findings[0]["category"], "sensitive-artifact")
 
     def test_detects_pem_file(self) -> None:
+        # Not a git repo: git can prove nothing about tracking or
+        # history, so the row is the disk-only one (low, no history
+        # recommendation) per the 24 Dec 2026 contract - the high
+        # finding requires git proof (tracked or in history).
         with tempfile.TemporaryDirectory() as td:
             repo = Path(td)
             (repo / "cert.pem").write_text("PEM DATA\n", encoding="utf-8")
@@ -308,7 +312,7 @@ class TestScanSensitiveArtifacts(unittest.TestCase):
                 repo_name="test", repo_path=repo, max_files=100
             )
             self.assertEqual(len(findings), 1)
-            self.assertEqual(findings[0]["severity"], "high")
+            self.assertEqual(findings[0]["severity"], "low")
 
     def test_detects_key_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:

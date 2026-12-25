@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from datetime import datetime, timezone
 from hashlib import sha1
 from pathlib import Path
@@ -197,6 +198,29 @@ def _scan_secret_patterns(
     return findings
 
 
+def _path_is_committed(repo_path: Path, rel: Path) -> bool:
+    """True when git tracks the path or it appears in history on any ref.
+
+    The 24 Dec 2026 training-assistant false positive: a sensitive-named
+    file that exists only on disk (ignored, never staged, zero commits on
+    any ref) read as a high finding recommending a history rewrite - for
+    a history that does not exist. The committed question is git's to
+    answer, not the working tree's."""
+    tracked = subprocess.run(
+        ["git", "-C", str(repo_path), "ls-files", "--", str(rel)],
+        capture_output=True,
+        text=True,
+    )
+    if tracked.returncode == 0 and tracked.stdout.strip():
+        return True
+    history = subprocess.run(
+        ["git", "-C", str(repo_path), "log", "--all", "--format=%H", "--", str(rel)],
+        capture_output=True,
+        text=True,
+    )
+    return history.returncode == 0 and bool(history.stdout.strip())
+
+
 def _scan_sensitive_artifacts(*, repo_name: str, repo_path: Path, max_files: int) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
     for path in _iter_repo_files(repo_path, max_files=max_files):
@@ -204,19 +228,38 @@ def _scan_sensitive_artifacts(*, repo_name: str, repo_path: Path, max_files: int
         name = path.name.lower()
         if name in _SENSITIVE_FILENAMES or path.suffix.lower() in {".pem", ".p12", ".key"}:
             fp = _fingerprint([repo_name, "sensitive-artifact", str(rel)])
-            findings.append(
-                {
-                    "fingerprint": fp,
-                    "category": "sensitive-artifact",
-                    "severity": "high",
-                    "confidence": "high",
-                    "title": "Sensitive key material file present in repo tree",
-                    "evidence": str(rel),
-                    "file": str(rel),
-                    "line": 0,
-                    "recommendation": "Remove secret material from repo history and store keys in a dedicated secret manager.",
-                }
-            )
+            if _path_is_committed(repo_path, rel):
+                findings.append(
+                    {
+                        "fingerprint": fp,
+                        "category": "sensitive-artifact",
+                        "severity": "high",
+                        "confidence": "high",
+                        "title": "Sensitive key material file present in repo history",
+                        "evidence": str(rel),
+                        "file": str(rel),
+                        "line": 0,
+                        "recommendation": "Remove secret material from repo history and store keys in a dedicated secret manager.",
+                    }
+                )
+            else:
+                # On disk only: git does not track it and no ref has ever
+                # carried it. There is no history to rewrite; the disk copy
+                # is the whole exposure, so the row stays informational and
+                # the recommendation stays on the disk copy.
+                findings.append(
+                    {
+                        "fingerprint": fp,
+                        "category": "sensitive-artifact",
+                        "severity": "low",
+                        "confidence": "high",
+                        "title": "Sensitive key material file present on disk only (not tracked, not in history)",
+                        "evidence": str(rel),
+                        "file": str(rel),
+                        "line": 0,
+                        "recommendation": "Move this file out of the repo directory and into a dedicated secret manager; git does not track it, so no history rewrite is needed.",
+                    }
+                )
     return findings
 
 

@@ -8,10 +8,84 @@ from unittest.mock import patch
 
 from driftdriver.secdrift import (
     _map_severity,
+    _scan_sensitive_artifacts,
     emit_security_review_tasks,
     run_as_lane,
     run_secdrift_scan,
 )
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+class SensitiveArtifactGitTests(unittest.TestCase):
+    """The 24 Dec 2026 training-assistant false positive: an ignored,
+    never-committed api env file read as a high finding with a
+    history-rewrite recommendation. The check must ask git, not the
+    working tree."""
+
+    def _scan_sensitive(self, repo: Path) -> list:
+        return _scan_sensitive_artifacts(
+            repo_name="demo", repo_path=repo, max_files=500
+        )
+
+    def test_tracked_sensitive_file_is_high_with_history_recommendation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git(repo, "init", "-q")
+            (repo / ".env").write_text("TOKEN=x1\n", encoding="utf-8")
+            _git(repo, "add", ".env")
+            findings = self._scan_sensitive(repo)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["severity"], "high")
+            self.assertIn("history", findings[0]["recommendation"].lower())
+
+    def test_history_only_sensitive_file_is_high(self) -> None:
+        # committed once, then removed from the index but still on disk:
+        # the history recommendation is the correct one.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git(repo, "init", "-q")
+            (repo / ".env").write_text("TOKEN=x1\n", encoding="utf-8")
+            _git(
+                repo,
+                "-c", "user.email=t@example.com",
+                "-c", "user.name=t",
+                "add", ".env",
+            )
+            _git(
+                repo,
+                "-c", "user.email=t@example.com",
+                "-c", "user.name=t",
+                "commit", "-q", "-m", "x",
+            )
+            _git(repo, "rm", "-q", "--cached", ".env")
+            findings = self._scan_sensitive(repo)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(findings[0]["severity"], "high")
+            self.assertIn("history", findings[0]["recommendation"].lower())
+
+    def test_ignored_disk_only_sensitive_file_is_not_high(self) -> None:
+        # on disk, ignored by rule, zero commits on any ref, never
+        # staged: no history exists to rewrite.
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            _git(repo, "init", "-q")
+            (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+            (repo / ".env").write_text("TOKEN=x1\n", encoding="utf-8")
+            findings = self._scan_sensitive(repo)
+            highs = [f for f in findings if f["severity"] == "high"]
+            self.assertEqual(highs, [])
+            for row in findings:
+                # the disk-only recommendation names the disk copy and
+                # says no rewrite is needed - it does not tell the user
+                # to remove anything from history.
+                self.assertIn("no history rewrite is needed", row["recommendation"].lower())
 
 
 class SecdriftTests(unittest.TestCase):
