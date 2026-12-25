@@ -259,6 +259,148 @@ def _load_ceiling(repo: Path) -> int:
     return value
 
 
+# ---------------------------------------------------------------------------
+# Degrade escalation wiring: audit ledger, wg log, waived followup, notify
+# ---------------------------------------------------------------------------
+
+
+def _wg_dir_for(repo: Path) -> Path:
+    """Same wg-dir resolution as the degrade state file."""
+    wg = repo / ".wg"
+    if not wg.exists():
+        wg = repo / ".workgraph"
+    return wg
+
+
+def _audit_path(repo: Path) -> Path:
+    """Append-only audit ledger: one line per escalation-worthy gate event."""
+    return _wg_dir_for(repo) / "service" / "acceptance-degrade-audit.jsonl"
+
+
+def _append_audit(repo: Path, event: dict[str, Any]) -> None:
+    path = _audit_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps({**event, "ts": dt.datetime.now(dt.timezone.utc).isoformat()})
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def _escalate_degrade(
+    *,
+    repo: Path,
+    task_id: str,
+    count: int,
+    ceiling: int,
+    failed: int,
+    total: int,
+) -> None:
+    """Loud escalation for one recorded degrade: audit entry + wg log.
+
+    Best-effort by the same rule as every gate side effect: a failing
+    escalation must never fail the completion path it reports on.
+    """
+    try:
+        _append_audit(
+            repo,
+            {
+                "event": "degraded",
+                "task_id": task_id,
+                "degrade_count": count,
+                "ceiling": ceiling,
+                "failed": failed,
+                "total": total,
+            },
+        )
+    except Exception:
+        pass
+    try:
+        from driftdriver.cli._helpers import _wg_log_message
+
+        _wg_log_message(
+            wg_dir=_wg_dir_for(repo),
+            task_id=task_id,
+            message=(
+                f"acceptance gate degraded (override {count}/{ceiling}): "
+                f"{failed} of {total} verify commands failed"
+            ),
+        )
+    except Exception:
+        pass
+
+
+def _escalate_ceiling(
+    *,
+    repo: Path,
+    task_id: str,
+    count: int,
+    ceiling: int,
+    failed: int,
+    total: int,
+) -> None:
+    """Escalation for a completion attempt blocked at the ceiling: audit
+    entry + wg log + waived followup (idempotent, high-signal) + wg notify
+    through the configured channels. Best-effort throughout."""
+    try:
+        _append_audit(
+            repo,
+            {
+                "event": "ceiling_blocked",
+                "task_id": task_id,
+                "degrade_count": count,
+                "ceiling": ceiling,
+                "failed": failed,
+                "total": total,
+            },
+        )
+    except Exception:
+        pass
+    try:
+        from driftdriver.cli._helpers import _wg_log_message
+
+        _wg_log_message(
+            wg_dir=_wg_dir_for(repo),
+            task_id=task_id,
+            message=(
+                f"acceptance gate blocked at degrade ceiling ({count}/{ceiling}): "
+                f"{failed} of {total} verify commands still failing; completion refused"
+            ),
+        )
+    except Exception:
+        pass
+    try:
+        from driftdriver.drift_task_guard import guarded_add_drift_task
+
+        waived_id = f"acceptance-waived-{task_id}"
+        guarded_add_drift_task(
+            wg_dir=_wg_dir_for(repo),
+            task_id=waived_id,
+            title=f"acceptance gate waived to the ceiling: {task_id}",
+            description=(
+                "The acceptance gate refused completion at the degrade ceiling.\n\n"
+                f"Origin task: {task_id}\n"
+                f"Degrades recorded: {count} (ceiling {ceiling})\n"
+                "The task's verify commands still fail. Fix the failures, or "
+                "explicitly accept the risk and reset the budget with "
+                "'driftdriver acceptance reset'.\n"
+            ),
+            lane_tag="gate",
+            after=task_id,
+        )
+    except Exception:
+        pass
+    try:
+        from driftdriver.notifications import notify_wg
+
+        notify_wg(
+            task_id,
+            f"acceptance gate blocked at degrade ceiling ({count}/{ceiling}) for {task_id}; "
+            "waived followup filed",
+            wg_dir=_wg_dir_for(repo),
+        )
+    except Exception:
+        pass
+
+
 def degrade_status(repo: Path) -> dict[str, Any]:
     """Return a summary of degrade state for CLI display."""
     state = load_degrade_state(repo)
@@ -359,6 +501,14 @@ def evaluate_acceptance(
             if record_degrade:
                 state[task_id] = current_degrades + 1
                 save_degrade_state(repo, state)
+                _escalate_degrade(
+                    repo=repo,
+                    task_id=task_id,
+                    count=current_degrades + 1,
+                    ceiling=degrade_ceiling,
+                    failed=len(failures),
+                    total=len(results),
+                )
             return GateResult(
                 status="degraded",
                 task_id=task_id,
@@ -373,6 +523,18 @@ def evaluate_acceptance(
             )
 
     # At or above ceiling: hard block
+    if record_degrade:
+        # A genuine completion attempt refused at the ceiling escalates
+        # loudly (audit, wg log, waived followup, notify); read-only
+        # inspections report without escalating.
+        _escalate_ceiling(
+            repo=repo,
+            task_id=task_id,
+            count=current_degrades,
+            ceiling=degrade_ceiling,
+            failed=len(failures),
+            total=len(results),
+        )
     return GateResult(
         status="blocked",
         task_id=task_id,

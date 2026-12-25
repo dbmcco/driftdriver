@@ -446,3 +446,91 @@ class TestConcurrentDegradeAccess(unittest.TestCase):
         )
         self.assertTrue(all(r.status == "degraded" for r in results), [r.status for r in results])
 
+
+
+class TestDegradeEscalationWiring(unittest.TestCase):
+    """Acceptance-gate degrades escalate loudly; inspections stay quiet.
+
+    Every recorded degrade (a genuine completion attempt consuming budget)
+    appends an audit entry and wg-logs the task. A completion attempt
+    blocked at the ceiling additionally creates a waived followup and
+    notifies through wg's configured channels. Read-only checks escalate
+    nothing - inspection must be silent.
+    """
+
+    def _patch_escalation(self):
+        """Capture the external effects; the audit file stays real on disk."""
+        from unittest.mock import patch
+
+        calls = {"log": [], "followup": [], "notify": []}
+        patchers = [
+            patch(
+                "driftdriver.cli._helpers._wg_log_message",
+                lambda **kw: calls["log"].append(kw),
+            ),
+            patch(
+                "driftdriver.drift_task_guard.guarded_add_drift_task",
+                lambda **kw: calls["followup"].append(kw) or "created",
+            ),
+            patch(
+                "driftdriver.notifications.notify_wg",
+                lambda task_id, message, **kw: calls["notify"].append((task_id, message)) or True,
+            ),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls
+
+    def _audit_lines(self, repo):
+        from driftdriver.acceptance_gate import _audit_path
+
+        path = _audit_path(Path(repo))
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_recorded_degrade_audits_and_wg_logs(self) -> None:
+        calls = self._patch_escalation()
+        with tempfile.TemporaryDirectory() as tmp:
+            wg_dir = _make_workgraph(tmp)
+            result = check_task(wg_dir, TASK_DEGRADE, record_degrade=True)
+            lines = self._audit_lines(tmp)
+        self.assertEqual(result.status, "degraded")
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["event"], "degraded")
+        self.assertEqual(lines[0]["task_id"], TASK_DEGRADE)
+        self.assertEqual(len(calls["log"]), 1)
+        self.assertIn("override 1/3", calls["log"][0]["message"])
+
+    def test_ceiling_block_creates_followup_and_notifies(self) -> None:
+        calls = self._patch_escalation()
+        with tempfile.TemporaryDirectory() as tmp:
+            wg_dir = _make_workgraph(tmp)
+            for _ in range(3):
+                check_task(wg_dir, TASK_DEGRADE, record_degrade=True)
+            blocked = check_task(wg_dir, TASK_DEGRADE, record_degrade=True)
+            lines = self._audit_lines(tmp)
+        self.assertEqual(blocked.status, "blocked")
+        ceiling_events = [line for line in lines if line["event"] == "ceiling_blocked"]
+        self.assertEqual(len(ceiling_events), 1)
+        self.assertEqual(len(calls["followup"]), 1)
+        self.assertEqual(
+            calls["followup"][0]["task_id"],
+            "acceptance-waived-" + TASK_DEGRADE,
+        )
+        self.assertEqual(len(calls["notify"]), 1)
+        self.assertEqual(calls["notify"][0][0], TASK_DEGRADE)
+
+    def test_read_only_checks_escalate_nothing(self) -> None:
+        calls = self._patch_escalation()
+        with tempfile.TemporaryDirectory() as tmp:
+            wg_dir = _make_workgraph(tmp)
+            for _ in range(5):
+                check_task(wg_dir, TASK_DEGRADE, record_degrade=False)
+            lines = self._audit_lines(tmp)
+        self.assertEqual(lines, [])
+        self.assertEqual(calls["log"], [])
+        self.assertEqual(calls["followup"], [])
+        self.assertEqual(calls["notify"], [])
+
