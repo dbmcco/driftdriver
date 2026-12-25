@@ -294,10 +294,16 @@ def test_fence_verify_disagreeing_with_node_verify_blocks() -> None:
     assert "pytest tests/evaluator.py" in finding.message
 
 
-def test_fence_verify_without_node_verify_blocks() -> None:
-    # node.verify is authoritative: a fence declaring verify commands the
-    # structured field does not confirm is the same drift seam, not a
-    # second, unvalidated path to gate commands.
+def test_fence_verify_with_unmapped_node_field_passes() -> None:
+    # Fence-authoritative shape (PlanForge V2): the node conversion
+    # deliberately leaves the structured verify field unmapped because
+    # wg add deprecated --verify; validation commands live only in the
+    # description fence. The declared commands ARE the contract, so an
+    # unmapped field plus a fence verify list must pass preflight, not
+    # block materialize with a contract-contradiction (the seam the old
+    # blocking behavior created). Disagreement with a NON-empty field
+    # still blocks - covered by test_fence_verify_disagreeing_with_
+    # node_verify_blocks above.
     node = PlannedNode(
         id="impl",
         title="Implement evaluator",
@@ -307,9 +313,8 @@ def test_fence_verify_without_node_verify_blocks() -> None:
         ),
     )
     result = preflight_plan([node], Path("/repo"))
-    assert not result.ok
-    assert [f.category for f in result.findings] == ["contract-contradiction"]
-    assert "verify" in result.findings[0].message
+    assert result.ok, [f.message for f in result.findings]
+    assert result.findings == []
 
 
 def test_scalar_fence_verify_is_malformed_at_preflight() -> None:
