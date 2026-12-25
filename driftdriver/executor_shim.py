@@ -62,8 +62,19 @@ class ExecutorShim:
         # BEFORE `wg done` fires. A blocked gate keeps the task's current
         # status and returns the failing criteria to the calling agent.
         if directive.action is Action.COMPLETE_TASK:
+            # Worktree evaluation (review D3-3): when the completing agent
+            # names its checkout (a worktree) in the directive's repo param,
+            # the gate verifies against that tree instead of the pre-merge
+            # main checkout; degrade state stays on the canonical wg dir.
+            _eval_root = directive.params.get("repo")
+            _eval_path = Path(str(_eval_root)).parent if (
+                _eval_root and Path(str(_eval_root)).name in (".workgraph", ".wg")
+            ) else (Path(str(_eval_root)) if _eval_root else None)
             gate = check_task(
-                self.wg_dir, directive.params["task_id"], record_degrade=True
+                self.wg_dir,
+                directive.params["task_id"],
+                record_degrade=True,
+                eval_root=_eval_path,
             )
             if gate.is_blocking:
                 self.log.mark_failed(

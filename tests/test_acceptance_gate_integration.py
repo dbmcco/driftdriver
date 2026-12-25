@@ -534,3 +534,61 @@ class TestDegradeEscalationWiring(unittest.TestCase):
         self.assertEqual(calls["followup"], [])
         self.assertEqual(calls["notify"], [])
 
+
+
+class TestWorktreeEvaluation(unittest.TestCase):
+    """Worktree-dispatched attempts are judged on their own tree (review D3-3).
+
+    The completing agent names its checkout via eval_root; verify commands
+    run there while the degrade state and audit ledger stay on the canonical
+    repo. A worktree-only artifact passes with eval_root and fails without.
+    """
+
+    def test_verify_commands_run_in_the_attempt_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wg_dir = _make_workgraph(tmp)
+            # The attempt's tree: a worktree-shaped dir holding the artifact.
+            attempt = Path(tmp) / "attempt-tree"
+            attempt.mkdir()
+            (attempt / "artifact.txt").write_text("present", encoding="utf-8")
+            # A task whose verify depends on the worktree-only artifact.
+            import json as _json
+            with (wg_dir / "graph.jsonl").open("a") as fh:
+                fh.write(_json.dumps({
+                    "kind": "task",
+                    "id": "integration.worktree",
+                    "title": "Worktree task",
+                    "description": (
+                        "```wg-contract\n"
+                        'verify = ["test -f artifact.txt"]\n'
+                        "```\n"
+                    ),
+                }) + "\n")
+
+            without_root = check_task(wg_dir, "integration.worktree", record_degrade=False)
+            with_root = check_task(
+                wg_dir,
+                "integration.worktree",
+                record_degrade=False,
+                eval_root=attempt,
+            )
+        self.assertNotEqual(without_root.status, "pass")
+        self.assertEqual(with_root.status, "pass")
+
+    def test_degrade_state_stays_canonical_under_eval_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wg_dir = _make_workgraph(tmp)
+            attempt = Path(tmp) / "attempt-tree"
+            attempt.mkdir()
+            result = check_task(
+                wg_dir,
+                TASK_DEGRADE,
+                record_degrade=True,
+                eval_root=attempt,
+            )
+            state = load_degrade_state(Path(tmp))
+            attempt_state = load_degrade_state(attempt)
+        self.assertEqual(result.status, "degraded")
+        self.assertEqual(state.get(TASK_DEGRADE), 1)
+        self.assertEqual(attempt_state, {})
+

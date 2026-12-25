@@ -435,6 +435,7 @@ def evaluate_acceptance(
     degrade_ceiling: int | None = None,
     timeout: int = 120,
     record_degrade: bool = True,
+    eval_root: Path | None = None,
 ) -> GateResult:
     """Evaluate a task's acceptance by running its verify commands.
 
@@ -461,9 +462,14 @@ def evaluate_acceptance(
             reason="No verify commands in task contract; gate cannot evaluate deterministically.",
         )
 
+    # Worktree evaluation (review D3-3): verify commands judge the
+    # completing attempt's tree, which for worktree-dispatched agents is
+    # their checkout, not the pre-merge main tree. Degrade state and the
+    # audit ledger stay on the canonical repo - only the verify cwd moves.
+    verify_cwd = Path(eval_root) if eval_root is not None else repo
     results: list[CriterionResult] = []
     for cmd in verify_commands:
-        result = _run_verify(cmd, repo, timeout)
+        result = _run_verify(cmd, verify_cwd, timeout)
         results.append(result)
 
     failures = [r for r in results if not r.passed]
@@ -806,7 +812,13 @@ def _load_snapshot(wg_dir: Path, task_id: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def check_task(wg_dir: Path, task_id: str, *, record_degrade: bool = True) -> GateResult:
+def check_task(
+    wg_dir: Path,
+    task_id: str,
+    *,
+    record_degrade: bool = True,
+    eval_root: Path | None = None,
+) -> GateResult:
     """Read a task's verify commands from graph.jsonl and run the acceptance gate.
 
     This is the integration point: the coordinator (or speedrift post-task
@@ -853,7 +865,7 @@ def check_task(wg_dir: Path, task_id: str, *, record_degrade: bool = True) -> Ga
         commands = [str(c) for c in snapshot.get("commands", [])]
         drift = not extraction.malformed and extraction.commands != commands
         result = evaluate_acceptance(
-            task_id, commands, repo, record_degrade=record_degrade
+            task_id, commands, repo, record_degrade=record_degrade, eval_root=eval_root
         )
         if drift:
             result.contract_drift = True
@@ -880,7 +892,7 @@ def check_task(wg_dir: Path, task_id: str, *, record_degrade: bool = True) -> Ga
             ),
         )
     return evaluate_acceptance(
-        task_id, extraction.commands, repo, record_degrade=record_degrade
+        task_id, extraction.commands, repo, record_degrade=record_degrade, eval_root=eval_root
     )
 
 
