@@ -407,3 +407,42 @@ class TestRouterCompletionBoundary(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestConcurrentDegradeAccess(unittest.TestCase):
+    """Two simultaneous degrade() invocations increment the counter exactly twice.
+
+    The per-task degrade state is shared mutable state on the completion path;
+    the atomic write (under the degrade lock) must not lose an increment to a
+    concurrent completion. This exercises the real path: check_task against a
+    real workgraph dir, two threads, a barrier to maximize contention.
+    """
+
+    def test_two_concurrent_degrades_increment_exactly_twice(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wg_dir = _make_workgraph(tmp)
+            barrier = threading.Barrier(2)
+            results = []
+
+            def _complete() -> None:
+                barrier.wait()
+                results.append(check_task(wg_dir, TASK_DEGRADE, record_degrade=True))
+
+            threads = [threading.Thread(target=_complete) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            state = load_degrade_state(Path(tmp))
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(
+            state.get(TASK_DEGRADE),
+            2,
+            "exactly two increments must survive two concurrent degrades",
+        )
+        self.assertTrue(all(r.status == "degraded" for r in results), [r.status for r in results])
+
