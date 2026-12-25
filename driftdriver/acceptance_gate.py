@@ -720,3 +720,232 @@ def check_task(wg_dir: Path, task_id: str, *, record_degrade: bool = True) -> Ga
     return evaluate_acceptance(
         task_id, extraction.commands, repo, record_degrade=record_degrade
     )
+
+
+# ---------------------------------------------------------------------------
+# Contract-facing API: typed AcceptanceEvaluator + per-repo DegradeCounter
+# ---------------------------------------------------------------------------
+# Additive layer for the accept-evaluator-core contract: the per-task
+# machinery above (verify-command gates, per-task degrade state with
+# quarantine) stays untouched and authoritative; these names add the typed
+# structural evaluator and the per-repo hard-lock counter the contract
+# specifies. The two degrade systems are distinct on purpose: per-task
+# (service state, quarantine, ceiling 3 fallback) vs per-repo (this layer,
+# ceiling 5 fallback).
+
+#: Fallback ceiling for the per-repo DegradeCounter (contract default).
+DEFAULT_REPO_DEGRADE_CEILING = 5
+
+_REPO_STATE_REL = Path(".workgraph") / "acceptance_degrade_state.json"
+_REPO_CEILING_KEY = "repo_degrade_ceiling"
+
+
+class AcceptanceEvaluator:
+    """Deterministic evaluator over typed structural acceptance criteria.
+
+    Accepts a list of acceptance_criteria dicts and a dict of artifacts and
+    returns the structured GateResult. Four structural check types are
+    implemented: file_exists, pattern_match, command_exit_code,
+    checkbox_state. Empty or missing criteria return the passthrough
+    no_criteria result, which never blocks completion. Pure until
+    evaluate() is invoked; the only side effect is a timeout-bounded
+    subprocess for command_exit_code criteria.
+    """
+
+    def __init__(
+        self,
+        root: Path | str = ".",
+        *,
+        task_id: str = "acceptance-evaluator",
+        timeout: int = 120,
+    ) -> None:
+        self._root = Path(root)
+        self._task_id = task_id
+        self._timeout = timeout
+
+    def evaluate(
+        self,
+        acceptance_criteria: list[dict[str, Any]] | None,
+        artifacts: dict[str, Any] | None = None,
+    ) -> GateResult:
+        criteria = list(acceptance_criteria or [])
+        if not criteria:
+            return GateResult(
+                status="no_criteria",
+                task_id=self._task_id,
+                reason="No acceptance criteria declared; passthrough.",
+            )
+        results = [self._run_check(c, artifacts or {}) for c in criteria]
+        passed = all(r.passed for r in results)
+        return GateResult(
+            status="pass" if passed else "blocked",
+            task_id=self._task_id,
+            results=results,
+        )
+
+    def _run_check(
+        self, criterion: dict[str, Any], artifacts: dict[str, Any]
+    ) -> CriterionResult:
+        kind = str(criterion.get("type") or "").strip()
+        handlers = {
+            "file_exists": self._check_file_exists,
+            "pattern_match": self._check_pattern_match,
+            "command_exit_code": self._check_command_exit_code,
+            "checkbox_state": self._check_checkbox_state,
+        }
+        handler = handlers.get(kind)
+        if handler is None:
+            return CriterionResult(command=repr(criterion), passed=False)
+        try:
+            return handler(criterion, artifacts)
+        except Exception:
+            return CriterionResult(command=repr(criterion), passed=False)
+
+    def _resolve_path(
+        self, criterion: dict[str, Any], artifacts: dict[str, Any]
+    ) -> Path | None:
+        if criterion.get("artifact") is not None:
+            value = artifacts.get(str(criterion["artifact"]))
+            if value is None:
+                return None
+            return self._root / str(value)
+        if criterion.get("path") is None:
+            return None
+        return self._root / str(criterion["path"])
+
+    def _check_file_exists(
+        self, criterion: dict[str, Any], artifacts: dict[str, Any]
+    ) -> CriterionResult:
+        path = self._resolve_path(criterion, artifacts)
+        ok = path is not None and path.exists()
+        return CriterionResult(
+            command="file_exists: " + str(path),
+            passed=ok,
+        )
+
+    def _check_pattern_match(
+        self, criterion: dict[str, Any], artifacts: dict[str, Any]
+    ) -> CriterionResult:
+        path = self._resolve_path(criterion, artifacts)
+        pattern = str(criterion.get("pattern") or "")
+        if path is None or not pattern or not path.exists():
+            return CriterionResult(
+                command="pattern_match: " + pattern,
+                passed=False,
+            )
+        found = re.search(pattern, path.read_text(encoding="utf-8", errors="replace")) is not None
+        return CriterionResult(command="pattern_match: " + pattern, passed=found)
+
+    def _check_command_exit_code(
+        self, criterion: dict[str, Any], artifacts: dict[str, Any]
+    ) -> CriterionResult:
+        command = str(criterion.get("command") or "").strip()
+        expected = int(criterion.get("expected_exit", 0))
+        if not command:
+            return CriterionResult(command="command_exit_code: (none)", passed=False)
+        try:
+            proc = subprocess.run(
+                command, shell=True, cwd=str(self._root), capture_output=True, timeout=self._timeout
+            )
+        except subprocess.TimeoutExpired:
+            return CriterionResult(command=command, passed=False)
+        return CriterionResult(command=command, passed=proc.returncode == expected, exit_code=proc.returncode)
+
+    def _check_checkbox_state(
+        self, criterion: dict[str, Any], artifacts: dict[str, Any]
+    ) -> CriterionResult:
+        path = self._resolve_path(criterion, artifacts)
+        label = str(criterion.get("label") or "").strip()
+        expected = bool(criterion.get("expected", True))
+        if path is None or not label or not path.exists():
+            return CriterionResult(command="checkbox_state: " + label, passed=False)
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if label not in line:
+                continue
+            stripped = line.strip()
+            checked = (
+                stripped.startswith("- [x]")
+                or stripped.startswith("- [X]")
+                or stripped.startswith("* [x]")
+            )
+            return CriterionResult(command="checkbox_state: " + label, passed=checked == expected)
+        return CriterionResult(command="checkbox_state: " + label, passed=False)
+
+
+class DegradeCounter:
+    """Per-repo degrade counter with a hard lock at the ceiling.
+
+    Persists its count to .workgraph/acceptance_degrade_state.json (atomic
+    tmp+replace; corrupt state fails open to 0) so the count survives process
+    restarts. The ceiling loads from the repo drift policy (the
+    repo_degrade_ceiling key in the acceptance section), falling back to the
+    default 5 when the file or key is absent. Once the count reaches the
+    ceiling, is_hard_locked() returns True and further degrade() calls return
+    a locked result without incrementing. reset() clears count and lock.
+    Distinct from the per-task degrade machinery above by design.
+    """
+
+    def __init__(self, repo_root: Path | str = ".") -> None:
+        self._root = Path(repo_root)
+
+    def _state_path(self) -> Path:
+        return self._root / _REPO_STATE_REL
+
+    def _load(self) -> int:
+        path = self._state_path()
+        if not path.exists():
+            return 0
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return int(data.get("count", 0) or 0)
+        except Exception:
+            return 0
+
+    def _save(self, count: int) -> None:
+        path = self._state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"count": int(count)}), encoding="utf-8")
+        tmp.replace(path)
+
+    def ceiling(self) -> int:
+        """Ceiling from the repo drift policy, default 5 when absent."""
+        path = _policy_path(self._root)
+        if not path.exists():
+            return DEFAULT_REPO_DEGRADE_CEILING
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return DEFAULT_REPO_DEGRADE_CEILING
+        section = data.get("acceptance")
+        if not isinstance(section, dict):
+            return DEFAULT_REPO_DEGRADE_CEILING
+        try:
+            value = int(section.get(_REPO_CEILING_KEY))
+        except (TypeError, ValueError):
+            return DEFAULT_REPO_DEGRADE_CEILING
+        return value if value > 0 else DEFAULT_REPO_DEGRADE_CEILING
+
+    def count(self) -> int:
+        return self._load()
+
+    def degrade(self) -> dict[str, Any]:
+        """Increment once; at/over the ceiling return a locked result
+        without incrementing further."""
+        if self.is_hard_locked():
+            return {"count": self.count(), "locked": True, "incremented": False}
+        new_count = self.count() + 1
+        try:
+            self._save(new_count)
+        except Exception:
+            pass
+        return {"count": new_count, "locked": new_count >= self.ceiling(), "incremented": True}
+
+    def is_hard_locked(self) -> bool:
+        return self.count() >= self.ceiling()
+
+    def reset(self) -> None:
+        try:
+            self._state_path().unlink(missing_ok=True)
+        except Exception:
+            pass
