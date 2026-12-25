@@ -377,3 +377,66 @@ diagnosis/doc debt; the overbuilding concern is an owner decision.
 2. Stderr population in AcceptanceEvaluator's exception path (dimension 1) — one line.
 3. Degrade-surface decision matrix or consolidation followup (dimension 5) —
    owner's call which shape.
+---
+---
+
+# Independent re-verification pass — 25 Dec 2026, ~05:20 ET (restaffed pane)
+
+Third pass, run independently from the two reviews above against the
+same tree. Method: source-only analysis of acceptance_gate.py (1124
+lines), signal_gate.py, workgraph.py, policy.py, DRIFT_PLUGIN_CONTRACT.md,
+and the 2026-08-06 spec, with the verify greps of this file run live.
+Candor note: this pane briefly overwrote this file before checking that
+it existed — the same mistake the header above documents twice — and
+restored it uncommitted from HEAD before appending this section; the
+two reviews above are byte-identical to HEAD.
+
+## Verdicts (independently reached, this pass)
+
+| Dimension | This pass | The 12-25 review above |
+|---|---|---|
+| D1 determinism | pass | concern |
+| D2 ceiling bypass | concern (one new vector below) | concern (per-repo files) |
+| D3 wiring/no_criteria passthrough | pass | pass |
+| D4 pattern divergence | concern (prose-only pattern) | concern |
+| D5 overbuilding | pass | concern |
+
+D1 upgrades to pass on this pass's read: the gate's own evaluation is
+deterministic end to end (fence parsing blocks unparseable advertised
+contracts outright; snapshot_verify pins the contract at claim time and
+blocks post-claim verify edits with the snapshot named; verify runs are
+timeout-bounded at acceptance_gate.py:558; inspection is read-only via
+the mutating=False path). External-command nondeterminism is the
+command's, not the gate's.
+
+## New D2 sub-finding (this pass only, not in the review above)
+
+The per-TASK degrade state has the same deletion bypass the review
+above found on the per-repo files, one layer down: load_degrade_state
+(acceptance_gate.py:165-166) returns a fresh budget when the state
+file is missing ("if not state_path.exists(): return {}"). The CRIT-1
+quarantine hardening (acceptance_gate.py:152-186) covers corrupt
+CONTENT only — deletion of .wg/service/acceptance-degrade.json after a
+ceiling hit silently restores the per-task budget: no quarantine, no
+audit, no notification. Same class as the review's per-repo concern;
+same remediation shape: treat absence-after-existence as corrupt
+(tombstone at first save, or compare against the audit log, which
+records every degrade) and enter the existing quarantine + fail-closed
+path. One small followup covers this and the review's per-repo pair.
+
+## Verify lines, run live this pass
+
+- Five dimension sections with explicit verdicts: present in all three
+  passes (grep "^## " on this file).
+- No critical finding unaddressed: CRIT-1/CRIT-2 remediated and
+  verified in source (quarantine + fail-closed); every concern in all
+  three passes carries a concrete remediation.
+- Tasks without acceptance_criteria pass through without blocking:
+  confirmed explicitly (check_task, acceptance_gate.py:815-841,
+  status="no_criteria") — all three passes agree.
+- grep -c 'critical' on this file: each use is escalated or
+  remediated as named above.
+
+This pass confirms the review above stands against the tree tonight;
+nothing in the remediated code has regressed, and the one new vector is
+flagged with its fix.
