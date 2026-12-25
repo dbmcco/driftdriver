@@ -779,6 +779,61 @@ def _reset_gate_failures(wg_dir: Path, task_id: str) -> None:
         pass
 
 
+def _ensure_gate_ceiling_followup(
+    *,
+    wg_dir: Path,
+    task_id: str,
+    degrades: int,
+    ceiling: int,
+    actor: Any = None,
+) -> str:
+    """Create the repo-level escalation followup when the degrade ceiling is
+    crossed. Idempotent per repo (fixed id), flagged high-priority via title
+    and tags so it reads above the normal waived-gate followups."""
+    from driftdriver.drift_task_guard import guarded_add_drift_task
+
+    ceiling_id = "gate-degrade-ceiling"
+    ts = datetime.now(timezone.utc).isoformat()
+    desc = (
+        "Repo gate-degrade ceiling crossed: waived drift has accumulated past "
+        f"the configured ceiling.\n\n"
+        f"Last origin task: {task_id}\n"
+        f"Degrades recorded: {degrades} (ceiling {ceiling})\n"
+        f"Triggered at: {ts}\n\n"
+        "Speedrift was flipped to observe: autonomous dispatch is halted until "
+        "this is addressed. The gate exit remains advisory so the graph cannot "
+        "deadlock. To re-arm:\n"
+        "- review the waived drift across the repo's gate-waived followups\n"
+        "- fix the drift or explicitly accept the risk\n"
+        "- clear the ledger with driftdriver.gate_degrade.reset_repo_degrades\n"
+        "- flip speedrift back to autonomous/supervise with an active lease\n"
+    )
+    guarded_add_drift_task(
+        wg_dir=wg_dir,
+        task_id=ceiling_id,
+        title=f"HIGH PRIORITY: repo gate-degrade ceiling crossed ({degrades}/{ceiling})",
+        description=desc,
+        lane_tag="gate",
+        actor=actor,
+        extra_tags=["priority:high", "escalation"],
+    )
+    return ceiling_id
+
+
+def _flip_speedrift_to_observe(*, wg_dir: Path, degrades: int, ceiling: int) -> None:
+    """Circuit-break: flip speedrift to observe so autonomous dispatch halts.
+    Best-effort by the same rule as every gate side effect: a control-state
+    failure must never turn the escape hatch into a graph deadlock."""
+    from driftdriver.speedriftd_state import write_control_state
+
+    write_control_state(
+        wg_dir.parent,
+        mode="observe",
+        source="gate-degrade-ceiling",
+        reason=f"repo degrade ceiling crossed ({degrades}/{ceiling}); autonomous dispatch halted",
+    )
+
+
 def _apply_gate_with_escape(
     *,
     wg_dir: Path,
@@ -840,11 +895,52 @@ def _apply_gate_with_escape(
                 )
             except Exception:
                 waived_id = None
+        # Per-repo ceiling: every degrade increments the repo ledger. At/over
+        # the ceiling the degrade STILL fires (the exit code below stays 0 --
+        # the ceiling bounds autonomy, never deadlock-safety) but escalates:
+        # loud log + high-priority ceiling followup + speedrift flipped to
+        # observe so autonomous dispatch halts. All best-effort by the same
+        # rule: a failing side effect must not turn the escape hatch into a
+        # graph deadlock.
+        from driftdriver.gate_degrade import load_repo_degrade_ceiling, record_repo_degrade
+
+        ceiling = load_repo_degrade_ceiling(wg_dir)
+        repo = record_repo_degrade(wg_dir, task_id, ceiling=ceiling)
+        escalated = False
+        if repo["crossed"]:
+            try:
+                _count_str = str(repo["count"]) + "/" + str(ceiling)
+                _wg_log_message(
+                    wg_dir=wg_dir,
+                    task_id=task_id,
+                    message=(
+                        "repo gate-degrade ceiling crossed ("
+                        + _count_str
+                        + "): speedrift flipped to observe, autonomous dispatch halted; "
+                        + "gate exit remains advisory (deadlock-safe)"
+                    ),
+                )
+                _ensure_gate_ceiling_followup(
+                    wg_dir=wg_dir,
+                    task_id=task_id,
+                    degrades=repo["count"],
+                    ceiling=ceiling,
+                    actor=actor,
+                )
+                _flip_speedrift_to_observe(
+                    wg_dir=wg_dir, degrades=repo["count"], ceiling=ceiling
+                )
+                escalated = True
+            except Exception:
+                escalated = False
         return {
             "degraded": True,
             "consecutive_failures": n,
             "exit_code": ExitCode.ok,
             "waived_followup": waived_id,
+            "repo_degrades": repo["count"],
+            "repo_ceiling": ceiling,
+            "escalated": escalated,
         }
 
     return {
